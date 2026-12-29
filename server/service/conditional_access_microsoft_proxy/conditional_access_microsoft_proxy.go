@@ -16,6 +16,8 @@ import (
 	platformhttp "github.com/fleetdm/fleet/v4/server/platform/http"
 )
 
+const maxProxyResponseBytes = 1 << 20
+
 // Proxy holds functionality to send requests to Entra via Fleet's MS proxy.
 type Proxy struct {
 	uri          string
@@ -34,7 +36,7 @@ func New(uri string, originGetter func() (string, error)) (*Proxy, error) {
 
 		originGetter: originGetter,
 
-		c: fleethttp.NewClient(fleethttp.WithNoTimeout()),
+		c: fleethttp.NewClient(fleethttp.WithMaxResponseSize(maxProxyResponseBytes)),
 	}, nil
 }
 
@@ -53,6 +55,7 @@ type CreateResponse struct {
 func (p *Proxy) Create(ctx context.Context, tenantID string) (*CreateResponse, error) {
 	var createResponse CreateResponse
 	if err := p.post(
+		ctx,
 		"/api/v1/microsoft-compliance-partner",
 		createRequest{TenantID: tenantID},
 		&createResponse,
@@ -74,6 +77,7 @@ type GetResponse struct {
 func (p *Proxy) Get(ctx context.Context, tenantID string, secret string) (*GetResponse, error) {
 	var getResponse GetResponse
 	if err := p.get(
+		ctx,
 		"/api/v1/microsoft-compliance-partner/settings",
 		url.Values{"entraTenantId": {tenantID}, "fleetServerSecret": {secret}},
 		&getResponse,
@@ -93,6 +97,7 @@ type DeleteResponse struct {
 func (p *Proxy) Delete(ctx context.Context, tenantID string, secret string) (*DeleteResponse, error) {
 	var deleteResponse DeleteResponse
 	if err := p.delete(
+		ctx,
 		"/api/v1/microsoft-compliance-partner",
 		url.Values{"entraTenantId": {tenantID}, "fleetServerSecret": {secret}},
 		&deleteResponse,
@@ -137,6 +142,7 @@ func (p *Proxy) SetComplianceStatus(
 ) (*SetComplianceStatusResponse, error) {
 	var setComplianceStatusResponse SetComplianceStatusResponse
 	if err := p.post(
+		ctx,
 		"/api/v1/microsoft-compliance-partner/device",
 		setComplianceStatusRequest{
 			TenantID: tenantID,
@@ -180,6 +186,7 @@ func (p *Proxy) GetMessageStatus(
 ) (*GetMessageStatusResponse, error) {
 	var getMessageStatusResponse GetMessageStatusResponse
 	if err := p.get(
+		ctx,
 		"/api/v1/microsoft-compliance-partner/device/message",
 		url.Values{"entraTenantId": {tenantID}, "fleetServerSecret": {secret}, "messageId": {messageID}},
 		&getMessageStatusResponse,
@@ -189,12 +196,12 @@ func (p *Proxy) GetMessageStatus(
 	return &getMessageStatusResponse, nil
 }
 
-func (p *Proxy) post(path string, request interface{}, response interface{}) error {
+func (p *Proxy) post(ctx context.Context, path string, request any, response any) error {
 	b, err := json.Marshal(request)
 	if err != nil {
 		return fmt.Errorf("marshal request: %w", err)
 	}
-	postRequest, err := http.NewRequest("POST", p.uri+path, nil)
+	postRequest, err := http.NewRequestWithContext(ctx, "POST", p.uri+path, nil)
 	if err != nil {
 		return fmt.Errorf("post create request: %w", err)
 	}
@@ -221,12 +228,12 @@ func (p *Proxy) post(path string, request interface{}, response interface{}) err
 	return nil
 }
 
-func (p *Proxy) get(path string, query url.Values, response any) error {
+func (p *Proxy) get(ctx context.Context, path string, query url.Values, response any) error {
 	getURL := p.uri + path
 	if len(query) > 0 {
 		getURL += "?" + query.Encode()
 	}
-	getRequest, err := http.NewRequest("GET", getURL, nil)
+	getRequest, err := http.NewRequestWithContext(ctx, "GET", getURL, nil)
 	if err != nil {
 		return fmt.Errorf("get create request: %w", platformhttp.MaskURLError(err))
 	}
@@ -251,12 +258,12 @@ func (p *Proxy) get(path string, query url.Values, response any) error {
 	return nil
 }
 
-func (p *Proxy) delete(path string, query url.Values, response any) error {
+func (p *Proxy) delete(ctx context.Context, path string, query url.Values, response any) error {
 	deleteURL := p.uri + path
 	if len(query) > 0 {
 		deleteURL += "?" + query.Encode()
 	}
-	deleteRequest, err := http.NewRequest("DELETE", deleteURL, nil)
+	deleteRequest, err := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
 	if err != nil {
 		return fmt.Errorf("delete create request: %w", platformhttp.MaskURLError(err))
 	}

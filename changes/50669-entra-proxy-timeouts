@@ -1,0 +1,1 @@
+- Fixed Fleet server background work that could hang forever when the Microsoft Entra conditional access proxy stopped responding during a host check-in. Requests to the proxy now time out, follow request cancellation, and reject oversized responses.

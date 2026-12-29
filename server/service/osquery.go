@@ -3971,9 +3971,17 @@ func (svc *Service) setHostConditionalAccessAsync(
 	}()
 }
 
-// conditionalAccessSetWaitTime is the interval to check for message status.
-// It's a global variable to be set in tests.
-var conditionalAccessSetWaitTime = 10 * time.Second
+// conditionalAccessSetWaitTime is the interval to check for message status, and
+// conditionalAccessMessageTimeout is how long to wait for the message to complete.
+// They're global variables to be set in tests.
+var (
+	conditionalAccessSetWaitTime    = 10 * time.Second
+	conditionalAccessMessageTimeout = 1 * time.Minute
+)
+
+// conditionalAccessSetTimeout bounds setHostConditionalAccess, which runs detached
+// from the check-in request.
+const conditionalAccessSetTimeout = 3 * time.Minute
 
 func (svc *Service) setHostConditionalAccess(
 	hostID uint,
@@ -3983,7 +3991,8 @@ func (svc *Service) setHostConditionalAccess(
 	compliant bool,
 	failingPolicyIDs []uint,
 ) error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), conditionalAccessSetTimeout)
+	defer cancel()
 
 	integration, err := svc.ds.ConditionalAccessMicrosoftGet(ctx)
 	if err != nil {
@@ -4037,13 +4046,15 @@ func (svc *Service) setHostConditionalAccess(
 	//
 
 	if hostPlatform == "darwin" {
-		const (
-			timeout = 1 * time.Minute
-		)
 		logger.DebugContext(ctx, "set compliance status message sent")
 		startTime := time.Now()
-		for range time.Tick(conditionalAccessSetWaitTime) {
-			if time.Since(startTime) > timeout {
+		waitCtx, cancelWait := context.WithTimeout(ctx, conditionalAccessMessageTimeout)
+		defer cancelWait()
+		ticker := time.NewTicker(conditionalAccessSetWaitTime)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-waitCtx.Done():
 				// No failure activity is recorded here. SetComplianceStatus
 				// succeeded (we have a MessageID), so the push was accepted by
 				// the remote provider; we just could not confirm completion
@@ -4051,12 +4062,16 @@ func (svc *Service) setHostConditionalAccess(
 				// failed_automation_conditional_access here would
 				// misrepresent an in-flight async operation as a rejection.
 				return ctxerr.Errorf(ctx, "timeout waiting for message after %s", time.Since(startTime))
+			case <-ticker.C:
 			}
 			logger.DebugContext(ctx, "get compliance status message wait")
+			// A stalled call gives up before the next tick and is retried then.
+			callCtx, cancelCall := context.WithTimeout(waitCtx, conditionalAccessSetWaitTime/2)
 			messageStatus, err := svc.conditionalAccessMicrosoftProxy.GetMessageStatus(
-				ctx,
+				callCtx,
 				integration.TenantID, integration.ProxyServerSecret, response.MessageID,
 			)
+			cancelCall()
 			if err != nil {
 				// Retry again in case of network or transient errors.
 				logger.InfoContext(ctx, "get message status, retrying", "err", err)

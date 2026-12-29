@@ -1,14 +1,18 @@
 package conditional_access_microsoft_proxy
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/fleetdm/fleet/v4/pkg/fleethttp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,6 +167,95 @@ func TestProxyTransportErrorMasksSecret(t *testing.T) {
 			require.NotContains(t, err.Error(), secret)
 			require.Contains(t, err.Error(), "fleetServerSecret=MASKED")
 			require.Contains(t, err.Error(), tenantID)
+		})
+	}
+}
+
+// proxyCalls returns a call for each Proxy method, covering the post, get and delete helpers.
+func proxyCalls(p *Proxy) map[string]func(ctx context.Context) error {
+	return map[string]func(ctx context.Context) error{
+		"create": func(ctx context.Context) error {
+			_, err := p.Create(ctx, "tenant")
+			return err
+		},
+		"get": func(ctx context.Context) error {
+			_, err := p.Get(ctx, "tenant", "secret")
+			return err
+		},
+		"delete": func(ctx context.Context) error {
+			_, err := p.Delete(ctx, "tenant", "secret")
+			return err
+		},
+		"set compliance status": func(ctx context.Context) error {
+			_, err := p.SetComplianceStatus(ctx, "tenant", "secret", "device", "upn", true, "name", "macOS", "14.0", true, time.Now())
+			return err
+		},
+		"get message status": func(ctx context.Context) error {
+			_, err := p.GetMessageStatus(ctx, "tenant", "secret", "message-id")
+			return err
+		},
+	}
+}
+
+func TestProxyStalledRequestFollowsContext(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	p, err := New(srv.URL, func() (string, error) { return "https://fleet.example.com", nil })
+	require.NoError(t, err)
+	// Requests without a deadline in ctx are still bounded by the client.
+	require.Equal(t, fleethttp.DefaultTimeout, p.c.Timeout)
+
+	for name, call := range proxyCalls(p) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+
+			start := time.Now()
+			err := call(ctx)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Less(t, time.Since(start), 5*time.Second)
+		})
+	}
+}
+
+func TestProxyRejectsOversizedResponse(t *testing.T) {
+	oversized := `{"message_id":"` + strings.Repeat("a", maxProxyResponseBytes) + `"}`
+
+	for _, withLength := range []bool{true, false} {
+		t.Run(fmt.Sprintf("content length %t", withLength), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if withLength {
+					w.Header().Set("Content-Length", strconv.Itoa(len(oversized)))
+				} else {
+					// Flushing first makes the server send the body chunked.
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write([]byte(oversized))
+			}))
+			defer srv.Close()
+
+			p, err := New(srv.URL, func() (string, error) { return "https://fleet.example.com", nil })
+			require.NoError(t, err)
+
+			for name, call := range proxyCalls(p) {
+				t.Run(name, func(t *testing.T) {
+					err := call(t.Context())
+					if withLength {
+						require.ErrorIs(t, err, fleethttp.ErrMaxSizeExceeded)
+					} else {
+						var maxBytesErr *http.MaxBytesError
+						require.ErrorAs(t, err, &maxBytesErr)
+					}
+				})
+			}
 		})
 	}
 }

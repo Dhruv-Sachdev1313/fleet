@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 	"github.com/fleetdm/fleet/v4/server/ptr"
 	"github.com/fleetdm/fleet/v4/server/pubsub"
 	"github.com/fleetdm/fleet/v4/server/service/async"
+	"github.com/fleetdm/fleet/v4/server/service/conditional_access_microsoft_proxy"
 	"github.com/fleetdm/fleet/v4/server/service/osquery_utils"
 	"github.com/fleetdm/fleet/v4/server/service/redis_policy_set"
 	kithttp "github.com/go-kit/kit/transport/http"
@@ -8243,6 +8245,70 @@ func TestProcessScriptsForNewlyFailingPoliciesScriptPlatform(t *testing.T) {
 			newlyFailing := map[uint]struct{}{policyID: {}}
 			require.NoError(t, svcImpl.processScriptsForNewlyFailingPolicies(ctx, hostID, nil, tt.platform, new("orbit-key"), nil, failing, newlyFailing))
 			require.Equal(t, tt.wantRun, ds.NewHostScriptExecutionRequestFuncInvoked)
+		})
+	}
+}
+
+func TestSetHostConditionalAccessStalledMessageStatus(t *testing.T) {
+	origWait, origTimeout := conditionalAccessSetWaitTime, conditionalAccessMessageTimeout
+	conditionalAccessSetWaitTime, conditionalAccessMessageTimeout = 20*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { conditionalAccessSetWaitTime, conditionalAccessMessageTimeout = origWait, origTimeout })
+
+	for _, tc := range []struct {
+		name          string
+		stalledCalls  int32 // status calls that hang until their context is done; later calls complete
+		wantErr       string
+		wantStatusSet bool
+	}{
+		{name: "proxy never answers", stalledCalls: 1000, wantErr: "timeout waiting for message"},
+		{name: "retries after a stalled call", stalledCalls: 1, wantStatusSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := new(mock.Store)
+			ds.ConditionalAccessMicrosoftGetFunc = func(ctx context.Context) (*fleet.ConditionalAccessMicrosoftIntegration, error) {
+				return &fleet.ConditionalAccessMicrosoftIntegration{TenantID: "tenant", ProxyServerSecret: "secret"}, nil
+			}
+			ds.SetHostConditionalAccessStatusFunc = func(ctx context.Context, hostID uint, managed, compliant bool) error {
+				return nil
+			}
+
+			var statusCalls atomic.Int32
+			proxy := &mockedConditionalAccessMicrosoftProxy{
+				setComplianceStatusFunc: func(
+					ctx context.Context, tenantID, secret, deviceID, userPrincipalName string, mdmEnrolled bool,
+					deviceName, osName, osVersion string, compliant bool, lastCheckInTime time.Time,
+				) (*conditional_access_microsoft_proxy.SetComplianceStatusResponse, error) {
+					_, hasDeadline := ctx.Deadline()
+					require.True(t, hasDeadline)
+					return &conditional_access_microsoft_proxy.SetComplianceStatusResponse{MessageID: "message-id"}, nil
+				},
+				getMessageStatusFunc: func(
+					ctx context.Context, tenantID, secret, messageID string,
+				) (*conditional_access_microsoft_proxy.GetMessageStatusResponse, error) {
+					if statusCalls.Add(1) <= tc.stalledCalls {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return &conditional_access_microsoft_proxy.GetMessageStatusResponse{
+						MessageID: messageID,
+						Status:    conditional_access_microsoft_proxy.MessageStatusCompleted,
+					}, nil
+				},
+			}
+			svc := &Service{ds: ds, conditionalAccessMicrosoftProxy: proxy, logger: slog.New(slog.DiscardHandler)}
+
+			start := time.Now()
+			err := svc.setHostConditionalAccess(1, "darwin", &fleet.HostConditionalAccessStatus{DeviceID: "device"}, true, true, nil)
+			require.Less(t, time.Since(start), 5*time.Second)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				// Each stalled call gave up on its own, so the loop kept retrying until its deadline.
+				require.Greater(t, statusCalls.Load(), int32(1))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, int32(2), statusCalls.Load())
+			}
+			require.Equal(t, tc.wantStatusSet, ds.SetHostConditionalAccessStatusFuncInvoked)
 		})
 	}
 }
